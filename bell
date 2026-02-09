@@ -1,0 +1,293 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <DNSServer.h>
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <RTClib.h>
+#include <EEPROM.h>
+
+/* ---------- PIN CONFIG ---------- */
+#define RELAY_PIN    26
+#define BUZZER_PIN   27
+
+/* ---------- EEPROM ---------- */
+#define EEPROM_SIZE 128
+#define MAX_BELLS 20
+#define EEPROM_START 0 // start address for bell schedules
+
+/* ---------- WIFI ---------- */
+const char* ssid = "College-Bell";
+const char* password = "12345678";
+IPAddress apIP(192,168,4,1);
+IPAddress netMsk(255,255,255,0);
+
+DNSServer dnsServer;
+WebServer server(80);
+
+/* ---------- OBJECTS ---------- */
+RTC_DS3231 rtc;
+LiquidCrystal_I2C lcd(0x27,16,2);
+
+/* ---------- BELL STRUCT ---------- */
+struct Bell {
+  uint8_t hour;
+  uint8_t minute;
+  uint8_t dayType;  // 0=Mon-Thu/Sat, 1=Friday
+  uint8_t duration; // seconds
+  bool done;
+};
+
+Bell bells[MAX_BELLS];
+int bellCount = 0;
+
+bool bellActive = false;
+unsigned long bellStart = 0;
+unsigned long currentBellDurationMs = 10000;
+
+/* ---------- HELPER ---------- */
+String getDayName(int day){
+  switch(day){
+    case 0: return "Sunday";
+    case 1: return "Monday";
+    case 2: return "Tuesday";
+    case 3: return "Wednesday";
+    case 4: return "Thursday";
+    case 5: return "Friday";
+    case 6: return "Saturday";
+    default: return "";
+  }
+}
+
+/* ---------- DEFAULT SCHEDULES ---------- */
+void loadDefaultSchedules() {
+  uint8_t defaultMonThu[6][2] = {{10,0},{11,15},{11,30},{12,45},{13,30},{15,0}};
+  uint8_t defaultFri[6][2] = {{10,0},{11,15},{11,30},{12,30},{13,45},{15,0}};
+  
+  bellCount = 0;
+  for(int i=0;i<6;i++){
+    bells[bellCount++] = {defaultMonThu[i][0], defaultMonThu[i][1], 0, 10, false};
+  }
+  for(int i=0;i<6;i++){
+    bells[bellCount++] = {defaultFri[i][0], defaultFri[i][1], 1, 10, false};
+  }
+  saveBells();
+}
+
+/* ---------- EEPROM FUNCTIONS ---------- */
+void loadBells(){
+  bellCount = EEPROM.read(EEPROM_START);
+  if(bellCount>MAX_BELLS || bellCount==0){
+    loadDefaultSchedules();
+    return;
+  }
+  for(int i=0;i<bellCount;i++){
+    bells[i].hour = EEPROM.read(EEPROM_START + 1 + i*4);
+    bells[i].minute = EEPROM.read(EEPROM_START + 1 + i*4 + 1);
+    bells[i].dayType = EEPROM.read(EEPROM_START + 1 + i*4 + 2);
+    bells[i].duration = EEPROM.read(EEPROM_START + 1 + i*4 + 3);
+    bells[i].done = false;
+  }
+}
+
+void saveBells(){
+  EEPROM.write(EEPROM_START, bellCount);
+  for(int i=0;i<bellCount;i++){
+    EEPROM.write(EEPROM_START + 1 + i*4, bells[i].hour);
+    EEPROM.write(EEPROM_START + 1 + i*4 + 1, bells[i].minute);
+    EEPROM.write(EEPROM_START + 1 + i*4 + 2, bells[i].dayType);
+    EEPROM.write(EEPROM_START + 1 + i*4 + 3, bells[i].duration);
+  }
+  EEPROM.commit();
+}
+
+/* ---------- WEB PAGE ---------- */
+String webPage(){
+  DateTime now = rtc.now();
+  int day = now.dayOfTheWeek();
+  String dayName = getDayName(day);
+
+  String html = "<!DOCTYPE html><html><head>";
+  html += "<meta name='viewport' content='width=device-width, initial-scale=1'>";
+  html += "<style>";
+  html += "body{font-family:Arial,sans-serif;text-align:center;background:#f2f2f2;}";
+  html += "h2{color:#0055aa;}";
+  html += "table{margin:auto;border-collapse:collapse;width:90%;}";
+  html += "th,td{border:1px solid #888;padding:10px;}";
+  html += "th{background:#0055aa;color:white;}";
+  html += "input{width:50px;text-align:center;}";
+  html += "button{padding:5px 10px;margin:3px;background:#0055aa;color:white;border:none;border-radius:5px;}";
+  html += "</style></head><body>";
+
+  html += "<h2>College Bell System</h2>";
+  html += "<p><b>Current Time:</b> " + String(now.hour()) + ":" +
+          (now.minute()<10?"0":"") + String(now.minute()) + ":" +
+          (now.second()<10?"0":"") + String(now.second()) + "</p>";
+  html += "<p><b>Today:</b> " + dayName + "</p>";
+
+  // Show schedules
+  html += "<h3>Schedules</h3><table><tr><th>#</th><th>Hour</th><th>Minute</th><th>Day</th><th>Duration(s)</th><th>Action</th></tr>";
+  for(int i=0;i<bellCount;i++){
+    html += "<tr>";
+    html += "<td>" + String(i+1) + "</td>";
+    html += "<td>" + String(bells[i].hour) + "</td>";
+    html += "<td>" + String(bells[i].minute) + "</td>";
+    html += "<td>" + String(bells[i].dayType==0?"Mon-Thu/Sat":"Friday") + "</td>";
+    html += "<td>";
+    html += "<form method='POST' action='/setduration" + String(i) + "'>";
+    html += "<input type='number' name='duration' min='1' max='60' value='" + String(bells[i].duration) + "'>";
+    html += "<button type='submit'>Set</button></form>";
+    html += "</td>";
+    html += "<td><a href='/delete?index="+String(i)+"'><button>Delete</button></a></td>";
+    html += "</tr>";
+  }
+  html += "</table>";
+
+  // Add schedule form
+  html += "<h3>Add Schedule</h3>";
+  html += "<form method='POST' action='/add'>";
+  html += "Hour: <input type='number' name='hour' min='0' max='23' required>";
+  html += " Minute: <input type='number' name='minute' min='0' max='59' required>";
+  html += " Day: <select name='dayType'><option value='0'>Mon-Thu/Sat</option><option value='1'>Friday</option></select>";
+  html += " Duration(s): <input type='number' name='duration' min='1' max='60' value='10' required>";
+  html += " <button type='submit'>Add</button></form>";
+
+  html += "<p><b>WiFi:</b> College-Bell | <b>Open:</b> 192.168.4.1</p>";
+  html += "</body></html>";
+
+  return html;
+}
+
+/* ---------- SETUP ---------- */
+void setup(){
+  Serial.begin(115200);
+  EEPROM.begin(EEPROM_SIZE);
+
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN,HIGH);
+  digitalWrite(BUZZER_PIN,LOW);
+
+  Wire.begin(21,22);
+  lcd.begin();
+  lcd.backlight();
+  lcd.clear();
+
+  if(!rtc.begin()){ 
+    lcd.print("RTC ERROR"); 
+    while(1); 
+  }
+
+  // Uncomment this only once to set RTC
+   //rtc.adjust(DateTime(2026,2,9,18,22,00));
+
+  loadBells(); // Load schedules from EEPROM
+
+  // Wi-Fi AP
+  WiFi.disconnect(true);
+  delay(500);
+  WiFi.mode(WIFI_AP);
+  delay(500);
+  bool ok = WiFi.softAP(ssid,password);
+  WiFi.softAPConfig(apIP,apIP,netMsk);
+
+  if(!ok){ lcd.print("AP FAILED"); Serial.println("❌ AP FAILED"); while(1);}
+  Serial.println("✅ AP STARTED: " + String(WiFi.softAPIP()));
+  dnsServer.start(53,"*",apIP);
+
+  // Web server routes
+  server.on("/",[](){ server.send(200,"text/html",webPage()); });
+
+  server.on("/add", HTTP_POST, [](){
+    if(bellCount<MAX_BELLS){
+      bells[bellCount].hour = server.arg("hour").toInt();
+      bells[bellCount].minute = server.arg("minute").toInt();
+      bells[bellCount].dayType = server.arg("dayType").toInt();
+      bells[bellCount].duration = server.arg("duration").toInt();
+      bells[bellCount].done = false;
+      bellCount++;
+      saveBells();
+    }
+    server.sendHeader("Location","/",true);
+    server.send(302,"text/plain","");
+  });
+
+  server.on("/delete",[](){
+    int idx = server.arg("index").toInt();
+    if(idx>=0 && idx<bellCount){
+      for(int i=idx;i<bellCount-1;i++) bells[i]=bells[i+1];
+      bellCount--;
+      saveBells();
+    }
+    server.sendHeader("Location","/",true);
+    server.send(302,"text/plain","");
+  });
+
+  // Individual duration setting routes
+  for(int i=0;i<MAX_BELLS;i++){
+    server.on("/setduration"+String(i), HTTP_POST, [i](){
+      int dur = server.arg("duration").toInt();
+      if(dur>=1 && dur<=60 && i<bellCount){
+        bells[i].duration = dur;
+        saveBells();
+      }
+      server.sendHeader("Location","/",true);
+      server.send(302,"text/plain","");
+    });
+  }
+
+  server.onNotFound([](){ server.sendHeader("Location","/",true); server.send(302,"text/plain",""); });
+  server.begin();
+
+  lcd.setCursor(0,0); lcd.print("College Bell");
+  lcd.setCursor(0,1); lcd.print("Day: --");
+}
+
+/* ---------- LOOP ---------- */
+void loop(){
+  dnsServer.processNextRequest();
+  server.handleClient();
+
+  DateTime now = rtc.now();
+  int day = now.dayOfTheWeek();
+  String dayName = getDayName(day);
+
+  lcd.setCursor(0,0);
+  lcd.print("Time: ");
+  lcd.print(now.hour()); lcd.print(":");
+  if(now.minute()<10) lcd.print("0");
+  lcd.print(now.minute()); lcd.print("   ");
+
+  lcd.setCursor(0,1);
+  lcd.print("Day: " + dayName + "     ");
+
+  if(day==0) return; // Sunday holiday
+
+  // Check bells
+  for(int i=0;i<bellCount;i++){
+    if(!bells[i].done && now.second()==0){
+      if( (bells[i].dayType==0 && (day>=1 && day<=4 || day==6)) ||
+          (bells[i].dayType==1 && day==5)){
+        if(now.hour()==bells[i].hour && now.minute()==bells[i].minute){
+          digitalWrite(RELAY_PIN,LOW);
+          digitalWrite(BUZZER_PIN,HIGH);
+          bellActive = true;
+          bellStart = millis();
+          currentBellDurationMs = bells[i].duration * 1000;
+          bells[i].done = true;
+        }
+      }
+    }
+  }
+
+  // Stop bell after currentBellDurationMs
+  if(bellActive && millis()-bellStart>=currentBellDurationMs){
+    digitalWrite(RELAY_PIN,HIGH);
+    digitalWrite(BUZZER_PIN,LOW);
+    bellActive = false;
+  }
+
+  // Reset bells at midnight
+  if(now.hour()==0 && now.minute()==0 && now.second()==0){
+    for(int i=0;i<bellCount;i++) bells[i].done=false;
+  }
+}
